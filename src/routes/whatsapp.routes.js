@@ -12,6 +12,8 @@ router.use(authenticate);
 
 router.get('/status', whatsappController.getStatus);
 router.get('/qr', whatsappController.getQrPage);
+router.get('/groups', whatsappController.getGroups);
+router.post('/groups/join', whatsappController.joinGroup);
 router.post('/send-message', whatsappController.sendMessage);
 router.post('/send-file', uploadSingleFile, whatsappController.sendFile);
 

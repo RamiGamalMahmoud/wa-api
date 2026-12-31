@@ -3,28 +3,74 @@
 const whatsappService = require('../services/whatsapp.service');
 const HttpError = require('../utils/http-error');
 
-const { WhatsAppNotConnectedError } = whatsappService;
-const PHONE_PATTERN = /^\+?\d{7,15}$/;
+const { WhatsAppNotConnectedError, WhatsAppTargetError } = whatsappService;
+const PHONE_DIGITS_PATTERN = /^\d{7,15}$/;
+const PHONE_FORMAT_PATTERN = /^[+\d\s().-]+$/;
+const JID_PATTERN = /^[A-Za-z0-9._:-]+@(g\.us|s\.whatsapp\.net)$/;
+const URL_SCHEME_PATTERN = /^https?:\/\//i;
+const WHATSAPP_HOST_PATTERN = /(^|\.)whatsapp\.com(?:[/:?#]|$)/i;
 
-function requirePhone(value) {
+function invalidTargetError() {
+    return new HttpError(
+        400,
+        'phone (or target/to) must be a phone number, a full WhatsApp JID, or a WhatsApp group invite link.',
+        'INVALID_PHONE'
+    );
+}
+
+function getRawTarget(body) {
+    for (const field of ['phone', 'target', 'to']) {
+        const value = body?.[field];
+
+        if (typeof value === 'string') {
+            if (value.trim().length > 0) {
+                return value;
+            }
+        } else if (value !== undefined && value !== null) {
+            return value;
+        }
+    }
+
+    return undefined;
+}
+
+function isInviteLike(value) {
+    return URL_SCHEME_PATTERN.test(value) || WHATSAPP_HOST_PATTERN.test(value);
+}
+
+function requireTarget(value) {
     if (typeof value !== 'string') {
-        throw new HttpError(
-            400,
-            'phone must contain 7 to 15 digits, optionally prefixed with +.',
-            'INVALID_PHONE'
-        );
+        throw invalidTargetError();
     }
 
     const trimmed = value.trim();
-    if (!PHONE_PATTERN.test(trimmed)) {
-        throw new HttpError(
-            400,
-            'phone must contain 7 to 15 digits, optionally prefixed with +.',
-            'INVALID_PHONE'
-        );
+    if (!trimmed) {
+        throw invalidTargetError();
     }
 
-    return trimmed.replace(/^\+/, '');
+    // Invite links are parsed and validated by the service.
+    if (isInviteLike(trimmed)) {
+        return trimmed;
+    }
+
+    if (trimmed.includes('@')) {
+        if (!JID_PATTERN.test(trimmed)) {
+            throw invalidTargetError();
+        }
+
+        return trimmed;
+    }
+
+    if (!PHONE_FORMAT_PATTERN.test(trimmed)) {
+        throw invalidTargetError();
+    }
+
+    const cleanPhone = trimmed.replace(/\D/g, '');
+    if (!PHONE_DIGITS_PATTERN.test(cleanPhone)) {
+        throw invalidTargetError();
+    }
+
+    return cleanPhone;
 }
 
 function requireMessage(value) {
@@ -57,6 +103,10 @@ function normalizeFileName(value) {
 function mapServiceError(error) {
     if (error instanceof WhatsAppNotConnectedError) {
         return new HttpError(503, error.message, error.code);
+    }
+
+    if (error instanceof WhatsAppTargetError) {
+        return new HttpError(400, error.message, error.code);
     }
 
     return error;
@@ -139,12 +189,45 @@ function getQrPage(req, res) {
     res.status(200).type('html').send(renderQrPage(status));
 }
 
+async function getGroups(req, res) {
+    try {
+        const groups = await whatsappService.getAllGroups();
+
+        res.status(200).json({
+            success: true,
+            count: groups.length,
+            groups,
+        });
+    } catch (error) {
+        throw mapServiceError(error);
+    }
+}
+
+async function joinGroup(req, res) {
+    const inviteLink = req.body?.inviteLink;
+
+    if (typeof inviteLink !== 'string' || inviteLink.trim().length === 0) {
+        throw new HttpError(
+            400,
+            'inviteLink must be a non-empty WhatsApp group invite link.',
+            'INVALID_INVITE_LINK'
+        );
+    }
+
+    try {
+        const groupId = await whatsappService.joinGroupByLink(inviteLink);
+        res.status(200).json({ success: true, groupId });
+    } catch (error) {
+        throw mapServiceError(error);
+    }
+}
+
 async function sendMessage(req, res) {
-    const phone = requirePhone(req.body?.phone);
+    const target = requireTarget(getRawTarget(req.body));
     const message = requireMessage(req.body?.message);
 
     try {
-        await whatsappService.sendTextMessage(phone, message);
+        await whatsappService.sendTextMessage(target, message);
     } catch (error) {
         throw mapServiceError(error);
     }
@@ -153,7 +236,7 @@ async function sendMessage(req, res) {
 }
 
 async function sendFile(req, res) {
-    const phone = requirePhone(req.body?.phone);
+    const target = requireTarget(getRawTarget(req.body));
     const caption = optionalCaption(req.body?.caption);
     const file = req.file;
 
@@ -165,7 +248,7 @@ async function sendFile(req, res) {
 
     try {
         await whatsappService.sendFileMessage(
-            phone,
+            target,
             file.buffer,
             file.mimetype,
             fileName,
@@ -181,6 +264,8 @@ async function sendFile(req, res) {
 module.exports = {
     getStatus,
     getQrPage,
+    getGroups,
+    joinGroup,
     sendMessage,
     sendFile,
 };
